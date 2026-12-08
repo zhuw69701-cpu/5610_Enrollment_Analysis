@@ -1,0 +1,110 @@
+name: Workflow A
+
+on:
+  workflow_dispatch:
+    inputs:
+      fast:
+        description: Use the smaller search for a quick validation run
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  analyze:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+
+      - name: Run analysis
+        env:
+          FAST_RUN: ${{ inputs.fast }}
+          MPLBACKEND: Agg
+        run: |
+          previous="$(mktemp -d)"
+          for item in outputs/figures outputs/tables outputs/results_summary.md; do
+            if [[ -e "$item" ]]; then
+              mv "$item" "$previous/"
+            fi
+          done
+
+          data_path=data/online_learning_dropout_dataset.csv
+          if [[ ! -f "$data_path" ]]; then
+            data_path=data/online_learning_dropout.csv
+          fi
+          args=(--data "$data_path" --n-jobs 2)
+          if [[ "$FAST_RUN" == true ]]; then
+            args+=(--fast)
+          fi
+          python main.py "${args[@]}"
+
+      - name: Number new outputs
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+
+          from openpyxl import load_workbook
+
+          figures = Path("outputs/figures")
+          tables = Path("outputs/tables")
+          figure_names = {
+              "fig_logit_interactions": "fig22_logit_interactions",
+              "fig_logit_residuals": "fig23_logit_residuals",
+          }
+          table_names = {
+              "logit_forward_selection": "31_logit_forward_selection",
+              "logit_aic_model_comparison": "32_logit_aic_model_comparison",
+              "logit_focused_interaction_lr": "33_logit_focused_interaction_lr",
+              "logit_interaction_lr": "34_logit_interaction_lr",
+              "logit_interaction_profiles": "35_logit_interaction_profiles",
+              "logit_residuals": "36_logit_residuals",
+              "cost_sensitive_thresholds": "37_cost_sensitive_thresholds",
+          }
+
+          for old, new in figure_names.items():
+              for suffix in (".png", ".pdf"):
+                  source = figures / (old + suffix)
+                  if source.is_file():
+                      source.rename(figures / (new + suffix))
+                  else:
+                      print(f"::warning::Figure not generated: {source}")
+
+          for old, new in table_names.items():
+              source = tables / (old + ".csv")
+              if source.is_file():
+                  source.rename(tables / (new + ".csv"))
+              else:
+                  print(f"::warning::Table not generated: {source}")
+
+          workbook_path = tables / "all_results.xlsx"
+          workbook = load_workbook(workbook_path)
+          for sheet in workbook.worksheets:
+              if sheet.title in table_names:
+                  sheet.title = table_names[sheet.title][:31]
+          for index, sheet in enumerate(sorted(workbook.worksheets, key=lambda item: item.title)):
+              workbook.move_sheet(sheet, offset=index - workbook.index(sheet))
+          workbook.save(workbook_path)
+
+          summary = Path("outputs/results_summary.md")
+          text = summary.read_text(encoding="utf-8")
+          if (tables / "34_logit_interaction_lr.csv").is_file():
+              text = text.replace("the logit_interaction_lr table", "Table 34 (logit_interaction_lr)")
+          summary.write_text(text, encoding="utf-8")
+          PY
+
+      - name: Save analysis results
+        uses: actions/upload-artifact@v7
+        with:
+          name: enrollment-analysis
+          path: |
+            outputs/figures/
+            outputs/tables/
+            outputs/results_summary.md
+          if-no-files-found: error
