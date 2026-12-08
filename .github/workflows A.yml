@@ -1,4 +1,4 @@
-name: Workflow A
+name: workflows/Workflow A
 
 on:
   workflow_dispatch:
