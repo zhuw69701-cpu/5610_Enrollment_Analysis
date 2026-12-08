@@ -1,7 +1,10 @@
 """Classical statistics: leakage audit, effect sizes, correlations, VIF, reliability, Firth/MLE logit."""
+import warnings
+
 import numpy as np
 import pandas as pd
 import statsmodels.api as sm
+import statsmodels.formula.api as smf
 from scipy import stats
 from scipy.special import expit
 from sklearn.feature_selection import mutual_info_classif
@@ -231,13 +234,17 @@ def firth_logit(X, y, max_iter=200, tol=1e-8):
     return beta, np.sqrt(np.diag(cov))
 
 
-def inferential_logit(df, y, predictors):
-    """Standardised-predictor logit → odds ratios per 1 SD. Falls back to Firth under separation."""
+def _standardized_logit_predictors(df, predictors):
     d = df[[p for p in predictors if p in df.columns]].apply(pd.to_numeric, errors="coerce")
     d = d.loc[:, d.notna().mean() > 0.5]
     d = d.fillna(d.median())
     d = d.loc[:, d.std() > 0]
-    z = (d - d.mean()) / d.std(ddof=0)
+    return (d - d.mean()) / d.std(ddof=0)
+
+
+def inferential_logit(df, y, predictors):
+    """Standardised-predictor logit → odds ratios per 1 SD. Falls back to Firth under separation."""
+    z = _standardized_logit_predictors(df, predictors)
     X = sm.add_constant(z, has_constant="add")
     yv = y.loc[X.index].astype(float).values
     method, healthy = "Maximum likelihood", False
@@ -270,3 +277,45 @@ def inferential_logit(df, y, predictors):
            "AIC": 2 * k - 2 * llf, "BIC": k * np.log(n) - 2 * llf,
            "AUC_in_sample": roc_auc_score(yv, pi)}
     return table, fit
+
+
+def engagement_tech_interaction(df, y, predictors):
+    """Compare main-effects and interaction GLMs on identical observations."""
+    data = _standardized_logit_predictors(df, predictors)
+    if not {"engagement_index", "tech_burden"}.issubset(data.columns):
+        raise ValueError("Both indices need sufficient data and variation.")
+    formula = "_dropout_outcome ~ " + " + ".join(data.columns)
+    data["_dropout_outcome"] = y.loc[data.index].astype(float)
+    term = "engagement_index:tech_burden"
+
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", message="Perfect separation.*")
+        main_fit = smf.glm(
+            formula, data=data, family=sm.families.Binomial()
+        ).fit(maxiter=300)
+        interaction_fit = smf.glm(
+            f"{formula} + {term}", data=data, family=sm.families.Binomial()
+        ).fit(maxiter=300)
+
+    df_diff = int(interaction_fit.df_model - main_fit.df_model)
+    if not (main_fit.converged and interaction_fit.converged and df_diff == 1):
+        raise ValueError("Both GLMs must converge and differ by one estimable parameter.")
+    if main_fit.nobs != interaction_fit.nobs:
+        raise ValueError("Both GLMs must use the same observations.")
+
+    lr_stat = 2 * (interaction_fit.llf - main_fit.llf)
+    if not np.isfinite(lr_stat) or lr_stat < -1e-8:
+        raise ValueError("The interaction model did not produce a valid LR statistic.")
+    lr_stat = max(0.0, lr_stat)
+    ci_low, ci_high = interaction_fit.conf_int().loc[term]
+
+    return pd.DataFrame([{
+        "interaction": term,
+        "n": int(interaction_fit.nobs),
+        "coefficient": interaction_fit.params[term],
+        "coef_ci_low": ci_low,
+        "coef_ci_high": ci_high,
+        "LR_chi2": lr_stat,
+        "LR_df": df_diff,
+        "LR_p": stats.chi2.sf(lr_stat, df_diff),
+    }])
