@@ -122,6 +122,12 @@ def main():
     T["08_reliability"], T["09_item_analysis"] = rel, rel_items
     or_tab, logit_fit = ST.inferential_logit(df, y, C.LOGIT_PREDICTORS)
     T["10_logit_odds_ratios"], T["11_logit_fit"] = or_tab, pd.DataFrame([logit_fit])
+    interaction_lr = safe(
+        "engagement × technical burden interaction",
+        ST.engagement_tech_interaction, df, y, C.LOGIT_PREDICTORS,
+    )
+    if interaction_lr is not None:
+        T["logit_interaction_lr"] = interaction_lr
     P.plot_corr_heatmap(corr); P.plot_associations(grp); P.plot_forest(or_tab, logit_fit)
 
     # 4. SPLIT -----------------------------------------------------------------
@@ -276,6 +282,13 @@ def main():
                 C.MODEL_DIR / "dropout_model.joblib")
 
     sig_or = or_tab[(or_tab.term != "const") & (or_tab.p < 0.05)]
+    interaction_summary = ["Interaction LR test unavailable (see run log)."]
+    if interaction_lr is not None:
+        result = interaction_lr.iloc[0]
+        interaction_summary = [
+            f"Engagement × technical burden: LR χ²({int(result.LR_df)}) = "
+            f"{result.LR_chi2:.2f}, p = {result.LR_p:.3g} (n = {int(result.n)})."
+        ]
     L = ["# Results summary: online-learning dropout early-warning model", "",
          f"_Generated {datetime.now():%Y-%m-%d %H:%M}_", "", "## Data",
          f"- n = **{len(df)}**, dropout prevalence **{y.mean():.1%}**; train/test = {len(idx_tr)}/{len(idx_te)}.",
@@ -288,6 +301,7 @@ def main():
          f"{logit_fit['Nagelkerke_R2']:.3f}, LR χ²({logit_fit['LR_df']}) = {logit_fit['LR_chi2']:.2f}, p = {logit_fit['LR_p']:.3g}.",
          *[f"- {C.pretty(r.term)}: OR = {r.OR:.2f} [{r.CI_low:.2f}, {r.CI_high:.2f}], p = {r.p:.3g}" for r in sig_or.itertuples()],
          f"- Max VIF = {vif.VIF.max():.2f}; condition number = {cond:.1f}.", "",
+         "## Engagement × technical burden interaction", *interaction_summary, "",
          "## Model selection: repeated nested CV (corrected 95% CI)", md_table(cv_auc), "",
          f"**Selected model: {best}**", "", "## Hold-out test (calibrated model)",
          f"- ROC-AUC = **{auc:.3f}** (DeLong 95% CI {auc_lo:.3f}–{auc_hi:.3f})",
