@@ -63,6 +63,67 @@ def parse_args():
     return ap.parse_args()
 
 
+
+def cost_sensitive_thresholds(y_train, p_train, y_test, p_test, baseline_threshold, baseline_rule):
+    """Select cost-minimizing cutoffs on OOF training predictions and score on holdout."""
+    y_train, p_train = np.asarray(y_train), np.asarray(p_train)
+    y_test, p_test = np.asarray(y_test), np.asarray(p_test)
+    # Include every distinct flagging rule, including contacting nobody.
+    thresholds = np.r_[np.nextafter(1.0, np.inf), np.unique(p_train)[::-1]]
+    positive = np.sort(p_train[y_train == 1])
+    negative = np.sort(p_train[y_train == 0])
+    train_fn = np.searchsorted(positive, thresholds, side="left")
+    train_fp = len(negative) - np.searchsorted(negative, thresholds, side="left")
+    rows = []
+    for fn_cost in (1, 2, 5):
+        cost = fn_cost * train_fn + train_fp
+        # Descending cutoffs break ties in favor of fewer contacts.
+        selected = thresholds[cost.argmin()]
+        for rule, cutoff in (("cost-minimizing", selected), (baseline_rule, baseline_threshold)):
+            pred = p_test >= cutoff
+            tn, fp, fn, tp = confusion_matrix(y_test, pred, labels=[0, 1]).ravel()
+            train_alerts = p_train >= cutoff
+            rows.append({
+                "rule": rule, "cost_FN": fn_cost, "cost_FP": 1,
+                "threshold": cutoff,
+                "oof_cost": int(fn_cost * ((y_train == 1) & ~train_alerts).sum()
+                                + ((y_train == 0) & train_alerts).sum()),
+                "test_contacts": int(tp + fp), "test_TP": int(tp), "test_FP": int(fp),
+                "test_FN": int(fn), "test_TN": int(tn), "test_cost": int(fn_cost * fn + fp),
+            })
+    return pd.DataFrame(rows)
+
+
+def plot_course_logit(tables, figure_dir):
+    import matplotlib.pyplot as plt
+
+    residuals = tables["logit_residuals"]
+    fig, ax = plt.subplots(figsize=(7, 4))
+    ax.scatter(residuals["fitted_probability"], residuals["deviance_residual"],
+               alpha=0.30, s=14)
+    ax.axhline(0, color="0.35", linewidth=1)
+    ax.set(xlabel="Fitted dropout probability", ylabel="Deviance residual",
+           title="AIC-selected logistic regression: residual diagnostics")
+    fig.tight_layout()
+    fig.savefig(figure_dir / "fig_logit_residuals.png", dpi=160)
+    plt.close(fig)
+
+    profiles = tables["logit_interaction_profiles"]
+    if not profiles.empty:
+        grouped = list(profiles.groupby("interaction", sort=False))
+        fig, axes = plt.subplots(1, len(grouped), figsize=(6 * len(grouped), 4), squeeze=False)
+        for ax, (term, frame) in zip(axes[0], grouped):
+            for quantile, line in frame.groupby("engagement_quantile", sort=True):
+                ax.plot(line["x_standardized"], line["predicted_dropout"],
+                        label=f"Engagement P{quantile * 100:.0f}")
+            ax.set(xlabel=f"{C.pretty(term.split(':')[1])} (standardized)",
+                   ylabel="Fitted dropout probability", ylim=(0, 1))
+            ax.legend()
+        fig.tight_layout()
+        fig.savefig(figure_dir / "fig_logit_interactions.png", dpi=160)
+        plt.close(fig)
+
+
 def main():
     args = parse_args()
     B = BUDGETS["fast" if args.fast else "full"]
@@ -123,11 +184,16 @@ def main():
     or_tab, logit_fit = ST.inferential_logit(df, y, C.LOGIT_PREDICTORS)
     T["10_logit_odds_ratios"], T["11_logit_fit"] = or_tab, pd.DataFrame([logit_fit])
     interaction_lr = safe(
-        "engagement × technical burden interaction",
-        ST.engagement_tech_interaction, df, y, C.LOGIT_PREDICTORS,
+        "pairwise logistic interactions",
+        ST.pairwise_logit_interactions, df, y, C.LOGIT_PREDICTORS,
     )
     if interaction_lr is not None:
         T["logit_interaction_lr"] = interaction_lr
+    course_logit = safe("AIC selection and logit diagnostics",
+                        ST.course_logit_analysis, df, y, C.LOGIT_PREDICTORS)
+    if course_logit is not None:
+        T.update(course_logit)
+        safe("logit diagnostic figures", plot_course_logit, course_logit, C.FIG_DIR)
     P.plot_corr_heatmap(corr); P.plot_associations(grp); P.plot_forest(or_tab, logit_fit)
 
     # 4. SPLIT -----------------------------------------------------------------
@@ -190,6 +256,9 @@ def main():
     thr_tab = E.threshold_table(y_tr.values, oof)
     thr = float(thr_tab.loc[thr_tab[args.threshold_rule].idxmax(), "threshold"])
     T["19_threshold_table_oof"] = thr_tab
+    T["cost_sensitive_thresholds"] = cost_sensitive_thresholds(
+        y_tr.values, oof, yt, p_cal, thr, args.threshold_rule,
+    )
     log(f"   calibration = {cal_method}; threshold ({args.threshold_rule}) = {thr:.2f}")
 
     # 7. HOLD-OUT EVALUATION -------------------------------------------------
@@ -282,13 +351,42 @@ def main():
                 C.MODEL_DIR / "dropout_model.joblib")
 
     sig_or = or_tab[(or_tab.term != "const") & (or_tab.p < 0.05)]
-    interaction_summary = ["Interaction LR test unavailable (see run log)."]
+    interaction_summary = ["Pairwise LR tests unavailable (see run log)."]
     if interaction_lr is not None:
-        result = interaction_lr.iloc[0]
+        tested = interaction_lr["LR_p_holm"].notna()
+        significant = interaction_lr["LR_p_holm"].lt(0.05)
         interaction_summary = [
-            f"Engagement × technical burden: LR χ²({int(result.LR_df)}) = "
-            f"{result.LR_chi2:.2f}, p = {result.LR_p:.3g} (n = {int(result.n)})."
+            f"- Valid tests: {tested.sum()}/{len(interaction_lr)}; "
+            f"Holm-adjusted p < 0.05: {significant.sum()}.",
+            "- See the logit_interaction_lr table for estimates and adjusted p-values.",
         ]
+        if significant.any():
+            interaction_summary.extend(
+                f"- {row.interaction.replace(':', ' × ')}: "
+                f"LR χ²({int(row.LR_df)}) = {row.LR_chi2:.2f}, "
+                f"Holm-adjusted p = {row.LR_p_holm:.3g}."
+                for row in interaction_lr.loc[significant].itertuples(index=False)
+            )
+    course_summary = ["AIC selection or diagnostics unavailable (see run log)."]
+    if course_logit is not None:
+        selection = course_logit["logit_forward_selection"]
+        course_summary = [
+            f"- AIC-selected terms: {selection.iloc[-1]['terms'] or '(intercept only)'}.",
+            md_table(course_logit["logit_aic_model_comparison"]),
+            "",
+            "### Focused interaction LR tests",
+            "The focused models share the selected controls and retain both component main effects.",
+            "These comparisons follow data-driven selection and are exploratory.",
+        ]
+        focused = course_logit["logit_focused_interaction_lr"]
+        if not focused.empty:
+            course_summary.extend(
+                f"- {row.interaction.replace(':', ' × ')}: LR χ²({int(row.LR_df)}) = "
+                f"{row.LR_chi2:.2f}, raw p = {row.LR_p:.3g}, "
+                f"Holm p across focused tests = {row.LR_p_holm_focused:.3g}."
+                for row in focused.itertuples(index=False)
+            )
+        course_summary += ["", "Residuals are saved for the AIC-selected main-effects model."]
     L = ["# Results summary: online-learning dropout early-warning model", "",
          f"_Generated {datetime.now():%Y-%m-%d %H:%M}_", "", "## Data",
          f"- n = **{len(df)}**, dropout prevalence **{y.mean():.1%}**; train/test = {len(idx_tr)}/{len(idx_te)}.",
@@ -301,13 +399,18 @@ def main():
          f"{logit_fit['Nagelkerke_R2']:.3f}, LR χ²({logit_fit['LR_df']}) = {logit_fit['LR_chi2']:.2f}, p = {logit_fit['LR_p']:.3g}.",
          *[f"- {C.pretty(r.term)}: OR = {r.OR:.2f} [{r.CI_low:.2f}, {r.CI_high:.2f}], p = {r.p:.3g}" for r in sig_or.itertuples()],
          f"- Max VIF = {vif.VIF.max():.2f}; condition number = {cond:.1f}.", "",
-         "## Engagement × technical burden interaction", *interaction_summary, "",
+         "## AIC forward selection and logistic diagnostics", *course_summary, "",
+         "## Exploratory interactions in the full main-effects model", *interaction_summary, "",
          "## Model selection: repeated nested CV (corrected 95% CI)", md_table(cv_auc), "",
          f"**Selected model: {best}**", "", "## Hold-out test (calibrated model)",
          f"- ROC-AUC = **{auc:.3f}** (DeLong 95% CI {auc_lo:.3f}–{auc_hi:.3f})",
          *[f"- {k}: {r.estimate:.3f} [{r.ci_low:.3f}, {r.ci_high:.3f}]" for k, r in test_ci.iterrows()],
          f"- Threshold ({args.threshold_rule}, chosen on OOF training predictions) = {thr:.2f}",
          f"- Calibration slope = {slope:.2f}, CITL = {citl:+.2f}, Hosmer–Lemeshow χ²({hl_df}) = {hl_c:.2f}, p = {hl_p:.3f}",
+         "", "## Cost-sensitive threshold scenarios",
+         "False-positive cost is one unit; false-negative costs are hypothetical.",
+         "Cost cutoffs were selected using training OOF predictions.",
+         md_table(T["cost_sensitive_thresholds"]),
          "", "## Trust diagnostics"]
     if perm:
         L.append(f"- Label-permutation test: CV-AUC {perm[0]:.3f} vs null {np.mean(perm[1]):.3f}; p = {perm[2]:.4f}")
