@@ -1,0 +1,143 @@
+name: Run enrollment analysis
+
+on:
+  workflow_dispatch:
+    inputs:
+      fast:
+        description: Use the smaller search for a quick validation run
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  analyze:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+
+      - name: Run analysis in a clean directory
+        env:
+          FAST_RUN: ${{ inputs.fast }}
+          MPLBACKEND: Agg
+        run: |
+          run_dir="$(mktemp -d "$RUNNER_TEMP/enrollment-run.XXXXXX")"
+          git archive HEAD -- . ':!outputs' | tar -x -C "$run_dir"
+          echo "ANALYSIS_RUN_DIR=$run_dir" >> "$GITHUB_ENV"
+
+          cd "$run_dir"
+          data_path=data/online_learning_dropout_dataset.csv
+          if [[ ! -f "$data_path" ]]; then
+            data_path=data/online_learning_dropout.csv
+          fi
+          if [[ ! -f "$data_path" ]]; then
+            echo 'The enrollment CSV is missing from data/.' >&2
+            exit 1
+          fi
+
+          args=(--data "$data_path" --n-jobs 2)
+          if [[ "$FAST_RUN" == true ]]; then
+            args+=(--fast)
+          fi
+          python main.py "${args[@]}"
+
+      - name: Number figures and tables
+        run: |
+          python - <<'PY'
+          import os
+          from pathlib import Path
+          import re
+          import shutil
+          from openpyxl import load_workbook
+
+          source = Path(os.environ["ANALYSIS_RUN_DIR"]) / "outputs"
+          target = Path(os.environ["RUNNER_TEMP"]) / "enrollment-numbered"
+
+          new_figures = {
+              "fig_logit_interactions": "fig07_logit_interactions",
+              "fig_logit_residuals": "fig08_logit_residuals",
+          }
+          new_tables = {
+              "logit_forward_selection": "12_logit_forward_selection",
+              "logit_aic_model_comparison": "13_logit_aic_model_comparison",
+              "logit_focused_interaction_lr": "14_logit_focused_interaction_lr",
+              "logit_interaction_lr": "15_logit_interaction_lr",
+              "logit_interaction_profiles": "16_logit_interaction_profiles",
+              "logit_residuals": "17_logit_residuals",
+              "cost_sensitive_thresholds": "26_cost_sensitive_thresholds",
+          }
+
+          def output_name(stem, added, prefix, insertions):
+              if stem in added:
+                  return added[stem]
+              match = re.fullmatch(rf"{prefix}(\d+)(_.+)", stem)
+              if match:
+                  old_number, suffix = int(match[1]), match[2]
+                  shift = sum(count for start, count in insertions if old_number >= start)
+                  return f"{prefix}{old_number + shift:02d}{suffix}"
+              return stem
+
+          def figure_name(stem):
+              return output_name(stem, new_figures, "fig", [(7, 2)])
+
+          def table_name(stem):
+              return output_name(stem, new_tables, "", [(12, 6), (20, 1)])
+
+          required = [source / "tables" / f"{name}.csv" for name in new_tables]
+          required += [
+              source / "figures" / f"{name}.{extension}"
+              for name in new_figures for extension in ("png", "pdf")
+          ]
+          required += [
+              source / "tables" / "all_results.xlsx",
+              source / "results_summary.md",
+          ]
+          for path in required:
+              if not path.is_file() or not path.stat().st_size:
+                  raise SystemExit(f"Expected analysis output is missing: {path}")
+
+          for directory, extensions, rename in (
+              ("figures", {".pdf", ".png"}, figure_name),
+              ("tables", {".csv"}, table_name),
+          ):
+              destination_dir = target / directory
+              destination_dir.mkdir(parents=True, exist_ok=True)
+              for path in sorted((source / directory).iterdir()):
+                  if path.is_file() and path.suffix in extensions:
+                      destination = destination_dir / (rename(path.stem) + path.suffix)
+                      if destination.exists():
+                          raise SystemExit(f"Conflicting output number: {destination}")
+                      shutil.copyfile(path, destination)
+
+          workbook = load_workbook(source / "tables" / "all_results.xlsx")
+          sheets = [(sheet, table_name(sheet.title)[:31]) for sheet in workbook.worksheets]
+          if len({name for _, name in sheets}) != len(sheets):
+              raise SystemExit("Two numbered sheets have the same Excel name.")
+
+          for index, (sheet, _) in enumerate(sheets):
+              sheet.title = f"renumbering_{index}"
+          for index, (sheet, name) in enumerate(sorted(sheets, key=lambda item: item[1])):
+              sheet.title = name
+              workbook.move_sheet(sheet, offset=index - workbook.index(sheet))
+          workbook.save(target / "tables" / "all_results.xlsx")
+
+          summary = (source / "results_summary.md").read_text(encoding="utf-8")
+          summary = summary.replace(
+              "the logit_interaction_lr table", "Table 15 (logit_interaction_lr)"
+          )
+          (target / "results_summary.md").write_text(summary, encoding="utf-8")
+          PY
+
+      - name: Save analysis results
+        uses: actions/upload-artifact@v7
+        with:
+          name: enrollment-analysis
+          path: ${{ runner.temp }}/enrollment-numbered/
+          if-no-files-found: error
