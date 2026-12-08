@@ -1,0 +1,7 @@
+step,added,AIC,AIC_improvement,terms,n
+0,(intercept only),1600.5610830582682,,,1200
+1,engagement_index,696.9512506342024,903.6098324240658,engagement_index,1200
+2,tech_burden,519.4483011527643,177.50294948143812,"engagement_index, tech_burden",1200
+3,perf_change,471.7858337806018,47.662467372162496,"engagement_index, tech_burden, perf_change",1200
+4,hours_week,459.1461185380588,12.639715242543048,"engagement_index, tech_burden, perf_change, hours_week",1200
+5,experience_index,457.36505764839853,1.781060889660239,"engagement_index, tech_burden, perf_change, hours_week, experience_index",1200

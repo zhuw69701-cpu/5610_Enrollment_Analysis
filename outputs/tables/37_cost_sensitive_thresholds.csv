@@ -1,0 +1,7 @@
+rule,cost_FN,cost_FP,threshold,oof_cost,test_contacts,test_TP,test_FP,test_FN,test_TN,test_cost
+cost-minimizing,1,1,0.5423062514793038,61,90,82,8,10,140,18
+F2,1,1,0.11,87,112,89,23,3,125,26
+cost-minimizing,2,1,0.24294849050842465,88,105,88,17,4,131,25
+F2,2,1,0.11,97,112,89,23,3,125,29
+cost-minimizing,5,1,0.0447045707883177,121,121,92,29,0,119,29
+F2,5,1,0.11,127,112,89,23,3,125,38

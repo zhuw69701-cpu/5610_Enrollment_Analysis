@@ -1,0 +1,3 @@
+interaction,n,base_terms,coefficient,coef_ci_low,coef_ci_high,LR_chi2,LR_df,LR_p,LR_p_holm_focused
+engagement_index:tech_burden,1200,"engagement_index, tech_burden, perf_change, hours_week, experience_index",0.17704175607535882,-0.20389106534632623,0.5579745774970439,0.840074507776194,1,0.3593754624312454,0.3593754624312454
+engagement_index:perf_change,1200,"engagement_index, tech_burden, perf_change, hours_week, experience_index",0.6729808360309502,0.2191670285420116,1.1267946435198888,9.192460336165595,1,0.002430140258612049,0.004860280517224098
