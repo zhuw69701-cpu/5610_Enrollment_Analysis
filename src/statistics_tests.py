@@ -1,4 +1,5 @@
 """Classical statistics: leakage audit, effect sizes, correlations, VIF, reliability, Firth/MLE logit."""
+from itertools import combinations
 import warnings
 
 import numpy as np
@@ -15,10 +16,10 @@ from sklearn.model_selection import StratifiedKFold, cross_val_score
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 from statsmodels.stats.multitest import multipletests
+from statsmodels.tools.sm_exceptions import PerfectSeparationError
 from statsmodels.stats.outliers_influence import variance_inflation_factor
 
 from . import config as C
-
 
 def _adjust(p, method):
     p = np.asarray(p, float)
@@ -279,43 +280,144 @@ def inferential_logit(df, y, predictors):
     return table, fit
 
 
-def engagement_tech_interaction(df, y, predictors):
-    """Compare main-effects and interaction GLMs on identical observations."""
-    data = _standardized_logit_predictors(df, predictors)
-    if not {"engagement_index", "tech_burden"}.issubset(data.columns):
-        raise ValueError("Both indices need sufficient data and variation.")
-    formula = "_dropout_outcome ~ " + " + ".join(data.columns)
-    data["_dropout_outcome"] = y.loc[data.index].astype(float)
-    term = "engagement_index:tech_burden"
-
+def _fit_interaction_glm(formula, data):
     with warnings.catch_warnings():
         warnings.filterwarnings("error", message="Perfect separation.*")
-        main_fit = smf.glm(
-            formula, data=data, family=sm.families.Binomial()
+        fit = smf.glm(
+            formula, data=data, family=sm.families.Binomial(), missing="raise"
         ).fit(maxiter=300)
-        interaction_fit = smf.glm(
-            f"{formula} + {term}", data=data, family=sm.families.Binomial()
-        ).fit(maxiter=300)
+    if not fit.converged or not np.isfinite(fit.llf):
+        raise ValueError("The logistic model did not converge to a finite likelihood.")
+    return fit
 
-    df_diff = int(interaction_fit.df_model - main_fit.df_model)
-    if not (main_fit.converged and interaction_fit.converged and df_diff == 1):
-        raise ValueError("Both GLMs must converge and differ by one estimable parameter.")
-    if main_fit.nobs != interaction_fit.nobs:
-        raise ValueError("Both GLMs must use the same observations.")
 
-    lr_stat = 2 * (interaction_fit.llf - main_fit.llf)
-    if not np.isfinite(lr_stat) or lr_stat < -1e-8:
-        raise ValueError("The interaction model did not produce a valid LR statistic.")
-    lr_stat = max(0.0, lr_stat)
-    ci_low, ci_high = interaction_fit.conf_int().loc[term]
+def pairwise_logit_interactions(df, y, predictors):
+    """Test each two-way interaction against the same main-effects GLM."""
+    data = _standardized_logit_predictors(df, predictors)
+    columns = list(data.columns)
+    if len(columns) < 2:
+        raise ValueError("At least two usable predictors are required.")
+    data["_dropout_outcome"] = y.loc[data.index].astype(float)
+    formula = "_dropout_outcome ~ " + " + ".join(columns)
+    main_fit = _fit_interaction_glm(formula, data)
 
-    return pd.DataFrame([{
-        "interaction": term,
-        "n": int(interaction_fit.nobs),
-        "coefficient": interaction_fit.params[term],
-        "coef_ci_low": ci_low,
-        "coef_ci_high": ci_high,
-        "LR_chi2": lr_stat,
-        "LR_df": df_diff,
-        "LR_p": stats.chi2.sf(lr_stat, df_diff),
-    }])
+    rows = []
+    for left, right in combinations(columns, 2):
+        term = f"{left}:{right}"
+        row = {
+            "interaction": term, "n": int(main_fit.nobs), "coefficient": np.nan,
+            "coef_ci_low": np.nan, "coef_ci_high": np.nan,
+            "LR_chi2": np.nan, "LR_df": np.nan, "LR_p": np.nan, "status": "ok",
+        }
+        try:
+            fit = _fit_interaction_glm(f"{formula} + {term}", data)
+            df_diff = int(fit.df_model - main_fit.df_model)
+            lr_stat = 2 * (fit.llf - main_fit.llf)
+            if fit.nobs != main_fit.nobs or df_diff != 1 or lr_stat < -1e-8:
+                raise ValueError("The models do not support a one-degree-of-freedom LR test.")
+            lr_stat = max(0.0, lr_stat)
+            ci_low, ci_high = fit.conf_int().loc[term]
+            row.update(
+                coefficient=fit.params[term], coef_ci_low=ci_low, coef_ci_high=ci_high,
+                LR_chi2=lr_stat, LR_df=df_diff, LR_p=stats.chi2.sf(lr_stat, df_diff),
+            )
+        except (ValueError, PerfectSeparationError, np.linalg.LinAlgError, Warning) as exc:
+            row["status"] = str(exc)
+        rows.append(row)
+
+    results = pd.DataFrame(rows)
+    results["LR_p_holm"] = _adjust(results["LR_p"], method="holm")
+    return results.sort_values("LR_p", kind="stable", ignore_index=True)
+
+
+
+def _logit_formula(columns):
+    return "_dropout_outcome ~ " + (" + ".join(columns) if columns else "1")
+
+
+def course_logit_analysis(df, y, predictors):
+    """Run AIC forward selection, focused LR tests and residual diagnostics."""
+    data = _standardized_logit_predictors(df, predictors)
+    remaining = list(data.columns)
+    data["_dropout_outcome"] = y.loc[data.index].astype(float)
+    selected = []
+    current = _fit_interaction_glm(_logit_formula(selected), data)
+    selection = [{"step": 0, "added": "(intercept only)", "AIC": current.aic,
+                  "AIC_improvement": np.nan, "terms": "", "n": int(current.nobs)}]
+
+    while remaining:
+        candidates = []
+        for name in remaining:
+            try:
+                fit = _fit_interaction_glm(_logit_formula(selected + [name]), data)
+            except (ValueError, PerfectSeparationError, np.linalg.LinAlgError, Warning):
+                continue
+            candidates.append((fit.aic, name, fit))
+        if not candidates:
+            break
+
+        aic, name, fit = min(candidates, key=lambda item: (item[0], item[1]))
+        improvement = current.aic - aic
+        if improvement <= 1e-8:
+            break
+
+        selected.append(name)
+        remaining.remove(name)
+        current = fit
+        selection.append({"step": len(selected), "added": name, "AIC": aic,
+                          "AIC_improvement": improvement, "terms": ", ".join(selected),
+                          "n": int(fit.nobs)})
+
+    full = _fit_interaction_glm(_logit_formula(list(data.columns.drop("_dropout_outcome"))), data)
+    comparison = pd.DataFrame([
+        {"model": label, "n": int(fit.nobs), "predictors": int(fit.df_model),
+         "loglik": fit.llf, "AIC": fit.aic, "BIC": fit.bic_llf}
+        for label, fit in (("full main-effects", full), ("AIC-selected main-effects", current))
+    ])
+
+    # Compare each focal interaction with the same hierarchy-preserving model.
+    pairs = [("engagement_index", "tech_burden"), ("engagement_index", "perf_change")]
+    available = [(left, right) for left, right in pairs if {left, right}.issubset(data.columns)]
+    focal_columns = list(dict.fromkeys(selected + [name for pair in available for name in pair]))
+    focal_formula = _logit_formula(focal_columns)
+    focal_base = _fit_interaction_glm(focal_formula, data)
+    tests, profiles = [], []
+    for left, right in available:
+        term = f"{left}:{right}"
+        fit = _fit_interaction_glm(f"{focal_formula} + {term}", data)
+        df_diff = int(fit.df_model - focal_base.df_model)
+        lr_stat = 2 * (fit.llf - focal_base.llf)
+        if fit.nobs != focal_base.nobs or df_diff != 1 or lr_stat < -1e-8:
+            raise ValueError(f"Invalid nested LR comparison for {term}.")
+        lr_stat = max(lr_stat, 0.0)
+        ci_low, ci_high = fit.conf_int().loc[term]
+        tests.append({"interaction": term, "n": int(fit.nobs), "base_terms": ", ".join(focal_columns),
+                      "coefficient": fit.params[term], "coef_ci_low": ci_low, "coef_ci_high": ci_high,
+                      "LR_chi2": lr_stat, "LR_df": df_diff, "LR_p": stats.chi2.sf(lr_stat, df_diff)})
+        x = np.linspace(data[right].quantile(0.05), data[right].quantile(0.95), 60)
+        for group, level in data[left].quantile([0.25, 0.50, 0.75]).items():
+            profile = pd.DataFrame(0.0, index=range(len(x)), columns=focal_columns)
+            profile[left] = level
+            profile[right] = x
+            profiles.append(pd.DataFrame({"interaction": term, "x_standardized": x,
+                                          "engagement_quantile": group,
+                                          "predicted_dropout": fit.predict(profile)}))
+
+    focused = pd.DataFrame(tests)
+    if not focused.empty:
+        focused["LR_p_holm_focused"] = _adjust(focused["LR_p"], method="holm")
+
+    residuals = pd.DataFrame({
+        "row": data.index, "observed_dropout": data["_dropout_outcome"].to_numpy(),
+        "fitted_probability": np.asarray(current.fittedvalues),
+        "deviance_residual": np.asarray(current.resid_deviance),
+        "pearson_residual": np.asarray(current.resid_pearson),
+        "studentized_pearson_residual": np.asarray(current.get_influence().resid_studentized),
+    })
+    return {
+        "logit_forward_selection": pd.DataFrame(selection),
+        "logit_aic_model_comparison": comparison,
+        "logit_focused_interaction_lr": focused,
+        "logit_interaction_profiles": pd.concat(profiles, ignore_index=True) if profiles else pd.DataFrame(),
+        "logit_residuals": residuals,
+    }
