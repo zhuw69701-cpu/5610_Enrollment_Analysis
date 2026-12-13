@@ -1,13 +1,13 @@
 scale,item,corrected_item_total_r,alpha_if_deleted
-Engagement,regular_login,0.891290334071355,0.9384061392415779
-Engagement,watch_full_lectures,0.8751399009093479,0.9410679163221332
-Engagement,complete_quizzes,0.8394040377288747,0.9473876029693551
-Engagement,active_participation_live,0.8793603582125906,0.9403708103120719
-Engagement,routine_consistency_support,0.8648222343531279,0.942902695397982
-Learning experience,teaching_method_clarity,0.8847149002683548,0.9292204860133959
-Learning experience,materials_helpfulness,0.8738330906987675,0.9310098181171981
-Learning experience,motivation_to_continue,0.8908303081124401,0.9280266457807607
-Learning experience,teacher_connection,0.7760578362190241,0.9495395565350364
-Learning experience,meets_expectations,0.8560000443914024,0.9340242983868345
-Technical burden,technical_problems,0.8486866860158704,
+Engagement,regular_login,0.8912903340713547,0.9384061392415779
+Engagement,watch_full_lectures,0.8751399009093483,0.9410679163221332
+Engagement,complete_quizzes,0.8394040377288744,0.9473876029693551
+Engagement,active_participation_live,0.8793603582125914,0.9403708103120719
+Engagement,routine_consistency_support,0.8648222343531288,0.942902695397982
+Learning experience,teaching_method_clarity,0.8847149002683553,0.9292204860133959
+Learning experience,materials_helpfulness,0.873833090698769,0.9310098181171981
+Learning experience,motivation_to_continue,0.8908303081124395,0.9280266457807607
+Learning experience,teacher_connection,0.776057836219025,0.9495395565350364
+Learning experience,meets_expectations,0.8560000443914019,0.9340242983868345
+Technical burden,technical_problems,0.8486866860158703,
 Technical burden,internet_connectivity_issue,0.8486866860158703,
